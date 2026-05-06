@@ -1,0 +1,388 @@
+# ============================================================
+# Mini Jira v0.1 — Database Schema (Drizzle ORM)
+# PostgreSQL 16
+# Fecha: 2026-04-27
+# ============================================================
+
+enums:
+  user_role:
+    values:
+      - admin
+      - member
+
+  ticket_status:
+    values:
+      - todo
+      - in_progress
+      - review
+      - done
+
+  ticket_priority:
+    values:
+      - low
+      - medium
+      - high
+
+  notification_status:
+    values:
+      - pending
+      - sent
+      - failed
+      - cancelled
+
+  notification_type:
+    values:
+      - ticket_assigned
+      - comment_added
+      - mention
+
+# ============================================================
+# TABLAS
+# ============================================================
+
+tables:
+
+  # ----------------------------------------------------------
+  # users
+  # ----------------------------------------------------------
+  users:
+    description: "Usuarios del sistema. Sin registro público; admin aprovisiona cuentas."
+    columns:
+      id:
+        type: uuid
+        primary_key: true
+        default: gen_random_uuid()
+      name:
+        type: varchar(255)
+        nullable: false
+      email:
+        type: varchar(255)
+        nullable: false
+      avatar_url:
+        type: varchar(500)
+        nullable: true
+      role:
+        type: user_role
+        nullable: false
+        default: "'member'"
+      is_active:
+        type: boolean
+        nullable: false
+        default: "true"
+        description: "Soft deactivation — DELETE /api/users/:id sets this to false"
+      created_at:
+        type: timestamptz
+        nullable: false
+        default: now()
+      updated_at:
+        type: timestamptz
+        nullable: false
+        default: now()
+    constraints:
+      - type: unique
+        name: uq_users_email
+        columns: [email]
+    indexes:
+      - name: idx_users_email
+        columns: [email]
+        unique: true
+      - name: idx_users_is_active
+        columns: [is_active]
+        where: "is_active = true"
+    triggers:
+      - name: trg_users_updated_at
+        event: BEFORE UPDATE
+        action: "SET NEW.updated_at = NOW()"
+
+  # ----------------------------------------------------------
+  # tickets
+  # ----------------------------------------------------------
+  tickets:
+    description: >
+      Tickets del tablero Kanban.
+      "Eliminar" = archivar (archived_at NOT NULL).
+      version (int) → Optimistic Locking con SELECT FOR UPDATE.
+    columns:
+      id:
+        type: uuid
+        primary_key: true
+        default: gen_random_uuid()
+      title:
+        type: varchar(120)
+        nullable: false
+      description:
+        type: text
+        nullable: true
+        description: "Markdown"
+      status:
+        type: ticket_status
+        nullable: false
+        default: "'todo'"
+      priority:
+        type: ticket_priority
+        nullable: false
+      is_blocked:
+        type: boolean
+        nullable: false
+        default: "false"
+        description: "Badge rojo lateral; coexiste con cualquier estado"
+      version:
+        type: integer
+        nullable: false
+        default: "1"
+        description: "Optimistic locking — incrementa en cada UPDATE"
+      created_by:
+        type: uuid
+        nullable: false
+        references:
+          table: users
+          column: id
+          on_delete: RESTRICT
+      archived_at:
+        type: timestamptz
+        nullable: true
+        description: "NULL = activo; NOT NULL = archivado (soft delete)"
+      created_at:
+        type: timestamptz
+        nullable: false
+        default: now()
+      updated_at:
+        type: timestamptz
+        nullable: false
+        default: now()
+    constraints:
+      - type: check
+        name: ck_tickets_title_not_blank
+        expression: "TRIM(title) <> ''"
+      - type: check
+        name: ck_tickets_version_positive
+        expression: "version >= 1"
+    indexes:
+      - name: idx_tickets_created_by
+        columns: [created_by]
+      - name: idx_tickets_status
+        columns: [status]
+        where: "archived_at IS NULL"
+      - name: idx_tickets_priority
+        columns: [priority]
+        where: "archived_at IS NULL"
+      - name: idx_tickets_created_at
+        columns: [created_at]
+      - name: idx_tickets_archived_at
+        columns: [archived_at]
+        where: "archived_at IS NOT NULL"
+    triggers:
+      - name: trg_tickets_updated_at
+        event: BEFORE UPDATE
+        action: "SET NEW.updated_at = NOW()"
+
+  # ----------------------------------------------------------
+  # ticket_assignees (M:N tickets ↔ users)
+  # ----------------------------------------------------------
+  ticket_assignees:
+    description: "Relación muchos a muchos entre tickets y usuarios asignados."
+    columns:
+      ticket_id:
+        type: uuid
+        nullable: false
+        references:
+          table: tickets
+          column: id
+          on_delete: CASCADE
+      user_id:
+        type: uuid
+        nullable: false
+        references:
+          table: users
+          column: id
+          on_delete: CASCADE
+    constraints:
+      - type: primary_key
+        name: pk_ticket_assignees
+        columns: [ticket_id, user_id]
+    indexes:
+      - name: idx_ta_user_id
+        columns: [user_id]
+
+  # ----------------------------------------------------------
+  # ticket_labels (1 ticket → N etiquetas libres)
+  # ----------------------------------------------------------
+  ticket_labels:
+    description: "Etiquetas de texto libre asociadas a un ticket."
+    columns:
+      ticket_id:
+        type: uuid
+        nullable: false
+        references:
+          table: tickets
+          column: id
+          on_delete: CASCADE
+      label:
+        type: varchar(100)
+        nullable: false
+    constraints:
+      - type: primary_key
+        name: pk_ticket_labels
+        columns: [ticket_id, label]
+      - type: check
+        name: ck_ticket_labels_label_not_blank
+        expression: "TRIM(label) <> ''"
+
+  # ----------------------------------------------------------
+  # comments
+  # ----------------------------------------------------------
+  comments:
+    description: >
+      Comentarios en texto plano. Sin edición; solo se archivan (soft delete).
+      La notificación de email se cancela si archived_at IS NOT NULL antes del despacho.
+    columns:
+      id:
+        type: uuid
+        primary_key: true
+        default: gen_random_uuid()
+      ticket_id:
+        type: uuid
+        nullable: false
+        references:
+          table: tickets
+          column: id
+          on_delete: CASCADE
+      author_id:
+        type: uuid
+        nullable: false
+        references:
+          table: users
+          column: id
+          on_delete: RESTRICT
+      body:
+        type: text
+        nullable: false
+      archived_at:
+        type: timestamptz
+        nullable: true
+        description: "NULL = activo; NOT NULL = archivado"
+      created_at:
+        type: timestamptz
+        nullable: false
+        default: now()
+    constraints:
+      - type: check
+        name: ck_comments_body_not_blank
+        expression: "TRIM(body) <> ''"
+    indexes:
+      - name: idx_comments_ticket_id
+        columns: [ticket_id]
+      - name: idx_comments_author_id
+        columns: [author_id]
+      - name: idx_comments_created_at
+        columns: [created_at]
+        description: "Soporte para paginación cursor"
+      - name: idx_comments_archived_at
+        columns: [archived_at]
+        where: "archived_at IS NOT NULL"
+
+  # ----------------------------------------------------------
+  # notifications
+  # ----------------------------------------------------------
+  notifications:
+    description: >
+      Cola persistente de notificaciones por email.
+      El worker consume registros con status = 'pending'.
+      Si el comentario asociado es archivado antes del envío, se cancela.
+    columns:
+      id:
+        type: uuid
+        primary_key: true
+        default: gen_random_uuid()
+      type:
+        type: notification_type
+        nullable: false
+        description: "ticket_assigned | comment_added | mention"
+      recipient_id:
+        type: uuid
+        nullable: false
+        references:
+          table: users
+          column: id
+          on_delete: CASCADE
+        description: "Usuario que recibirá el email"
+      ticket_id:
+        type: uuid
+        nullable: false
+        references:
+          table: tickets
+          column: id
+          on_delete: CASCADE
+      comment_id:
+        type: uuid
+        nullable: true
+        references:
+          table: comments
+          column: id
+          on_delete: SET NULL
+        description: "NULL si la notificación es de asignación"
+      status:
+        type: notification_status
+        nullable: false
+        default: "'pending'"
+      attempts:
+        type: integer
+        nullable: false
+        default: "0"
+        description: "Número de intentos de envío. Máximo 3."
+      last_attempt_at:
+        type: timestamptz
+        nullable: true
+        description: "Timestamp del último intento de envío"
+      sent_at:
+        type: timestamptz
+        nullable: true
+        description: "Timestamp de envío exitoso"
+      created_at:
+        type: timestamptz
+        nullable: false
+        default: now()
+    constraints:
+      - type: check
+        name: ck_notifications_attempts_max
+        expression: "attempts <= 3"
+    indexes:
+      - name: idx_notifications_status
+        columns: [status]
+        where: "status = 'pending'"
+        description: "Worker query: buscar pendientes"
+      - name: idx_notifications_recipient_id
+        columns: [recipient_id]
+      - name: idx_notifications_ticket_id
+        columns: [ticket_id]
+      - name: idx_notifications_comment_id
+        columns: [comment_id]
+        where: "comment_id IS NOT NULL"
+
+# ============================================================
+# ESTADO FLOW (referencia visual)
+# ============================================================
+#
+#   todo → in_progress → review → done
+#              ↕
+#          is_blocked (flag booleano, no columna propia)
+#
+# Transiciones válidas:
+#   todo        → in_progress
+#   in_progress → review
+#   in_progress → todo       (rollback)
+#   review      → done
+#   review      → in_progress (rechazo)
+#
+# is_blocked puede activarse/desactivarse en cualquier estado
+# excepto 'done'.
+# ============================================================
+
+# ============================================================
+# REDIS KEYS (no persisten en PostgreSQL)
+# ============================================================
+#
+# refresh_token:{userId}     → refresh token hash  (TTL: JWT_REFRESH_EXPIRY)
+# rate_limit:{endpoint}:{key} → counter            (TTL: 60s)
+# refresh_lock:{userId}      → mutex               (TTL: 5s)
+# ============================================================
